@@ -1,160 +1,158 @@
+# api/views.py
+
+from django.db import transaction
+from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
-from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.response import Response
-from django.db import transaction, DatabaseError
-from django.core.exceptions import ObjectDoesNotExist
+from rest_framework.exceptions import ValidationError, PermissionDenied
+from rest_framework.permissions import IsAuthenticated, AllowAny, IsAdminUser
 from .models import Movie, Show, Booking
 from .serializers import MovieSerializer, ShowSerializer, BookingSerializer, UserSerializer
-from rest_framework.permissions import IsAuthenticated, AllowAny
-import time
 import re
 
+from .utils import get_user_from_token
+from rest_framework.views import APIView
+
+class TokenVerificationView(APIView):
+    permission_classes = [AllowAny] # Make the view public for testing
+
+    def post(self, request, *args, **kwargs):
+        token_to_check = request.data.get("token")
+
+        if not token_to_check:
+            return Response({"error": "Token not provided"}, status=400)
+
+        user = get_user_from_token(token_to_check)
+
+        if user:
+            return Response({"message": f"Token is valid for user: {user.username}"})
+        else:
+            return Response({"message": "Token is invalid or expired."}, status=401)
+
 class RegisterView(generics.CreateAPIView):
+    """
+    Register a new user. (Public)
+    """
     serializer_class = UserSerializer
     permission_classes = [AllowAny]
 
-    def perform_create(self, serializer):
-        try:
-            serializer.save()
-        except Exception as e:
-            raise ValidationError(f"Failed to create user: {str(e)}")
+
+# --- Movie and Show Management Views ---
 
 class MovieListCreate(generics.ListCreateAPIView):
-    queryset = Movie.objects.all()
+    """
+    List all movies (for any authenticated user) or
+    create a new movie (admin only).
+    """
+    queryset = Movie.objects.all().order_by('title')
     serializer_class = MovieSerializer
-    permission_classes = [IsAuthenticated]
 
-    def perform_create(self, serializer):
-        try:
-            serializer.save()
-        except Exception as e:
-            raise ValidationError(f"Failed to create movie: {str(e)}")
+    def get_permissions(self):
+        """
+        Allows any authenticated user to list (GET),
+        but only admins to create (POST).
+        """
+        if self.request.method == 'GET':
+            return [IsAuthenticated()]
+        return [IsAdminUser()]
 
 class MovieDetail(generics.RetrieveUpdateDestroyAPIView):
+    """
+    Retrieve, update, or delete a movie instance. (Admin only)
+    """
     queryset = Movie.objects.all()
     serializer_class = MovieSerializer
-    permission_classes = [IsAuthenticated]
-    
-    def perform_update(self, serializer):
-        try:
-            serializer.save()
-        except Exception as e:
-            raise ValidationError(f"Failed to update movie: {str(e)}")
-             
-    def perform_destroy(self, instance):
-        try:
-            instance.delete()
-        except Exception as e:
-            raise ValidationError(f"Failed to delete movie: {str(e)}")
+    permission_classes = [IsAdminUser]
 
 class ShowListCreate(generics.ListCreateAPIView):
-    queryset = Show.objects.all()
+    """
+    List or create shows for a movie. (Admin only)
+    Used for managing shows at /api/movies/<id>/shows/manage/
+    """
+    serializer_class = ShowSerializer
+    permission_classes = [IsAdminUser]
+
+    def get_queryset(self):
+        movie_id = self.kwargs['movie_id']
+        return Show.objects.filter(movie_id=movie_id).order_by('date_time')
+
+    def perform_create(self, serializer):
+        movie = get_object_or_404(Movie, id=self.kwargs['movie_id'])
+        serializer.save(movie=movie)
+
+
+# --- User-Facing Views ---
+
+class MovieShowList(generics.ListAPIView):
+    """
+    List all available shows for a given movie. (For any authenticated user)
+    """
     serializer_class = ShowSerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        movie_id = self.kwargs.get('movie_id')
-        if movie_id:
-            return Show.objects.filter(movie_id=movie_id)
-        return Show.objects.all()
+        movie_id = self.kwargs['movie_id']
+        return Show.objects.filter(movie_id=movie_id).order_by('date_time')
+
+class BookShowView(generics.CreateAPIView):
+    """
+    Book a seat for a specific show. (For any authenticated user)
+    """
+    serializer_class = BookingSerializer
+    permission_classes = [IsAuthenticated]
 
     def perform_create(self, serializer):
-        try:
-            movie_id = self.kwargs.get('movie_id')
-            if not Movie.objects.filter(id=movie_id).exists():
-                raise ValidationError("Invalid movie ID")
-            serializer.save(movie_id=movie_id)
-        except Exception as e:
-            raise ValidationError(f"Failed to create show: {str(e)}")
+        show = get_object_or_404(Show, id=self.kwargs['show_id'])
+        seat_number = self.request.data.get('seat_number')
 
-class ShowDetail(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Show.objects.all()
-    serializer_class = ShowSerializer
-    permission_classes = [IsAuthenticated]
-    
-    def get_queryset(self):
-        movie_id = self.kwargs.get('movie_id')
-        if movie_id:
-            return Show.objects.filter(movie_id=movie_id)
-        return Show.objects.all()
+        if not seat_number or not re.match(r'^[A-Z]\d{1,2}$', seat_number):
+            raise ValidationError("Seat number must be in a valid format (e.g., 'A1', 'C12').")
 
-    def perform_update(self, serializer):
-        try:
-            serializer.save()
-        except Exception as e:
-            raise ValidationError(f"Failed to update show: {str(e)}")
-             
-    def perform_destroy(self, instance):
-        try:
-            instance.delete()
-        except Exception as e:
-            raise ValidationError(f"Failed to delete show: {str(e)}")
+        with transaction.atomic():
+            # Lock the show row to prevent race conditions during booking
+            show_for_update = Show.objects.select_for_update().get(id=show.id)
 
-class BookingListCreate(generics.ListCreateAPIView):
-    queryset = Booking.objects.all()
+            # Check if show is fully booked
+            active_bookings = show_for_update.bookings.filter(status=Booking.BookingStatus.BOOKED).count()
+            if active_bookings >= show_for_update.total_seats:
+                raise ValidationError("This show is fully booked.")
+
+            # Check if the specific seat is already booked
+            if show_for_update.bookings.filter(seat_number=seat_number, status=Booking.BookingStatus.BOOKED).exists():
+                raise ValidationError(f"Seat {seat_number} is already booked for this show.")
+
+            serializer.save(user=self.request.user, show=show)
+
+class MyBookingsListView(generics.ListAPIView):
+    """
+    List all bookings for the currently logged-in user.
+    """
     serializer_class = BookingSerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Booking.objects.filter(user=self.request.user)
+        return Booking.objects.filter(user=self.request.user).order_by('-created_at')
 
-    def perform_create(self, serializer):
-        max_retries = 3
-        retry_delay = 0.1
-
-        for attempt in range(max_retries):
-            try:
-                with transaction.atomic():
-                    show_id = self.kwargs.get('show_id')
-                    try:
-                        show = Show.objects.select_for_update().get(id=show_id)
-                    except ObjectDoesNotExist:
-                        raise ValidationError("Show does not exist")
-
-                    seat_number = serializer.validated_data.get('seat_number')
-                    if not re.match(r'^[A-Z]\d+$', seat_number):
-                        raise ValidationError("Seat number must be in format like 'A1' or 'B12'")
-
-                    if Booking.objects.filter(show=show, seat_number=seat_number, is_active=True).exists():
-                        raise ValidationError(f"Seat {seat_number} is already booked")
-
-                    active_bookings = Booking.objects.filter(show=show, is_active=True).count()
-                    if active_bookings >= show.total_seats:
-                        raise ValidationError("Show is fully booked")
-
-                    serializer.save(user=self.request.user, show=show)
-                    return
-            except DatabaseError as e:
-                if attempt == max_retries - 1:
-                    raise ValidationError(f"Failed to book seat after {max_retries} attempts: {str(e)}")
-                time.sleep(retry_delay)
-            except ValidationError as e:
-                raise
-            except Exception as e:
-                raise ValidationError(f"Failed to create booking: {str(e)}")
-
-class BookingDetail(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Booking.objects.all()
-    serializer_class = BookingSerializer
+class CancelBookingView(generics.GenericAPIView):
+    """
+    Cancel a specific booking via a POST request.
+    """
     permission_classes = [IsAuthenticated]
+    serializer_class = BookingSerializer
 
-    def get_queryset(self):
-        return Booking.objects.filter(user=self.request.user)
+    def post(self, request, *args, **kwargs):
+        booking_id = self.kwargs['booking_id']
+        booking = get_object_or_404(Booking, id=booking_id)
 
-    def perform_update(self, serializer):
-        try:
-            if self.get_object().user != self.request.user:
-                raise PermissionDenied("You can only update your own bookings")
-            serializer.save()
-        except Exception as e:
-            raise ValidationError(f"Failed to update booking: {str(e)}")
+        # Ensure a user can only cancel their own booking
+        if booking.user != request.user:
+            raise PermissionDenied("You do not have permission to cancel this booking.")
 
-    def perform_destroy(self, instance):
-        try:
-            if instance.user != self.request.user:
-                raise PermissionDenied("You can only cancel your own bookings")
-            with transaction.atomic():
-                instance.is_active = False
-                instance.save()
-        except Exception as e:
-            raise ValidationError(f"Failed to cancel booking: {str(e)}")
+        if booking.status == Booking.BookingStatus.CANCELLED:
+            return Response({"detail": "This booking has already been cancelled."}, status=status.HTTP_400_BAD_REQUEST)
+
+        booking.status = Booking.BookingStatus.CANCELLED
+        booking.save()
+
+        serializer = self.get_serializer(booking)
+        return Response(serializer.data, status=status.HTTP_200_OK)
